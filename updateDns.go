@@ -83,7 +83,9 @@ func main() {
 		ipAddress, error := getRelevantIpAddress(configuration)
 		if error != nil {
 			log(false, "Failed to get relevant IP, skipping run. Reason: %s", error.Error())
-			return
+			myCancel()
+			time.Sleep(time.Duration(configuration.GLESYS_INTERVAL) * time.Second)
+			continue
 		}
 		log(true, "Using IP: %s", ipAddress.String())
 
@@ -116,61 +118,71 @@ func main() {
 			}
 
 			for _, host := range hosts {
-				var selectedRecord *glesys.DNSDomainRecord
+				selectedRecords := make([]*glesys.DNSDomainRecord, 0)
 				for _, r := range *currentRecords {
-					if strings.EqualFold(r.Host, host) {
-						selectedRecord = &r
-						break
+					if strings.EqualFold(r.Type, "a") && strings.EqualFold(r.Host, host) {
+						selectedRecords = append(selectedRecords, &r)
 					}
 				}
-				if selectedRecord == nil {
-					log(false, "Unable to find host %s, skipping", host)
+				if len(selectedRecords) == 0 {
+					log(false, "Unable to find an A record for host %s, skipping", host)
 					continue
 				}
 
-				log(true, "Selected record to update: %d-%s.%s:%s (%d)",
-					selectedRecord.RecordID,
-					selectedRecord.Host,
-					selectedRecord.DomainName,
-					selectedRecord.Data,
-					selectedRecord.TTL)
-
-				if strings.EqualFold(selectedRecord.Data, ipAddress.String()) {
-					log(true, "Existing values are correct, no update needed.")
-					skippedRecords = append(skippedRecords, fmt.Sprintf("%s.%s", host, domain))
-					continue
+				if len(selectedRecords) > 1 {
+					log(true, "Found %d A records for host %s, updating all of them", len(selectedRecords), host)
 				}
 
-				log(false, "Updating selected record: %d-%s.%s:%s (%d)",
-					selectedRecord.RecordID,
-					selectedRecord.Host,
-					selectedRecord.DomainName,
-					selectedRecord.Data,
-					selectedRecord.TTL)
+				for _, selectedRecord := range selectedRecords {
 
-				updateRecordParams := glesys.UpdateRecordParams{}
-				updateRecordParams.RecordID = selectedRecord.RecordID
-				updateRecordParams.Host = selectedRecord.Host
-				updateRecordParams.Data = ipAddress.String()
-				updateRecordParams.TTL = selectedRecord.TTL
+					log(true, "Selected record to update: %d-%s.%s:%s (%d)",
+						selectedRecord.RecordID,
+						selectedRecord.Host,
+						selectedRecord.DomainName,
+						selectedRecord.Data,
+						selectedRecord.TTL)
 
-				if configuration.GLESYS_TTL > 0 {
-					updateRecordParams.TTL = configuration.GLESYS_TTL
+					if strings.EqualFold(selectedRecord.Data, ipAddress.String()) {
+						log(true, "Existing values are correct, no update needed.")
+						skippedRecord := fmt.Sprintf("%s.%s", host, domain)
+						if len(selectedRecords) > 1 {
+							skippedRecord = fmt.Sprintf("%s.%s (%d)", host, domain, selectedRecord.RecordID)
+						}
+						skippedRecords = append(skippedRecords, skippedRecord)
+						continue
+					}
+
+					log(false, "Updating selected record: %d-%s.%s:%s (%d)",
+						selectedRecord.RecordID,
+						selectedRecord.Host,
+						selectedRecord.DomainName,
+						selectedRecord.Data,
+						selectedRecord.TTL)
+
+					updateRecordParams := glesys.UpdateRecordParams{}
+					updateRecordParams.RecordID = selectedRecord.RecordID
+					updateRecordParams.Host = selectedRecord.Host
+					updateRecordParams.Data = ipAddress.String()
+					updateRecordParams.TTL = selectedRecord.TTL
+
+					if configuration.GLESYS_TTL > 0 {
+						updateRecordParams.TTL = configuration.GLESYS_TTL
+					}
+
+					updatedRecord, error := client.DNSDomains.UpdateRecord(myContext, updateRecordParams)
+
+					if error != nil {
+						log(false, "Failed to update record: %s", error.Error())
+						continue
+					}
+
+					log(false, "Returned record: %d-%s.%s:%s (%d)",
+						updatedRecord.RecordID,
+						updatedRecord.Host,
+						updatedRecord.DomainName,
+						updatedRecord.Data,
+						updatedRecord.TTL)
 				}
-
-				updatedRecord, error := client.DNSDomains.UpdateRecord(myContext, updateRecordParams)
-
-				if error != nil {
-					log(false, "Failed to update record: %s", error.Error())
-					continue
-				}
-
-				log(false, "Returned record: %d-%s.%s:%s (%d)",
-					updatedRecord.RecordID,
-					updatedRecord.Host,
-					updatedRecord.DomainName,
-					updatedRecord.Data,
-					updatedRecord.TTL)
 			}
 
 		}
