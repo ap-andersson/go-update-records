@@ -106,7 +106,10 @@ func TestUpdateDomain(t *testing.T) {
 				{"recordid":1,"domainname":"example.com","host":"@","type":"MX","data":"10 mail.example.com.","ttl":3600},
 				{"recordid":2,"domainname":"example.com","host":"@","type":"A","data":"198.51.100.1","ttl":3600},
 				{"recordid":3,"domainname":"example.com","host":"www","type":"A","data":"203.0.113.7","ttl":3600},
-				{"recordid":4,"domainname":"example.com","host":"txt","type":"TXT","data":"hello","ttl":3600}]}}`)
+				{"recordid":4,"domainname":"example.com","host":"txt","type":"TXT","data":"hello","ttl":3600},
+				{"recordid":5,"domainname":"example.com","host":"multi","type":"A","data":"198.51.100.1","ttl":3600},
+				{"recordid":6,"domainname":"example.com","host":"multi","type":"A","data":"203.0.113.7","ttl":3600},
+				{"recordid":7,"domainname":"example.com","host":"multi","type":"A","data":"198.51.100.2","ttl":3600}]}}`)
 		case "/domain/updaterecord":
 			var params glesys.UpdateRecordParams
 			if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
@@ -124,16 +127,20 @@ func TestUpdateDomain(t *testing.T) {
 	if err := client.SetBaseURL(server.URL); err != nil {
 		t.Fatal(err)
 	}
-	domain := DomainHosts{Domain: "example.com", Hosts: []string{"@", "www", "txt", "missing"}}
+	domain := DomainHosts{Domain: "example.com", Hosts: []string{"@", "www", "txt", "missing", "multi"}}
 
 	for _, test := range []struct{ configuredTtl, wantTtl int }{{0, 3600}, {300, 300}} {
 		updates = nil
 		skipped := updateDomain(context.Background(), client, domain, net.ParseIP("203.0.113.7"), test.configuredTtl)
 
-		if want := []string{"www.example.com"}; !reflect.DeepEqual(skipped, want) {
+		if want := []string{"www.example.com", "multi.example.com (6)"}; !reflect.DeepEqual(skipped, want) {
 			t.Errorf("skipped %v, want %v", skipped, want)
 		}
-		want := []glesys.UpdateRecordParams{{RecordID: 2, Host: "@", Data: "203.0.113.7", TTL: test.wantTtl}}
+		want := []glesys.UpdateRecordParams{
+			{RecordID: 2, Host: "@", Data: "203.0.113.7", TTL: test.wantTtl},
+			{RecordID: 5, Host: "multi", Data: "203.0.113.7", TTL: test.wantTtl},
+			{RecordID: 7, Host: "multi", Data: "203.0.113.7", TTL: test.wantTtl},
+		}
 		if !reflect.DeepEqual(updates, want) {
 			t.Errorf("updates %+v, want %+v", updates, want)
 		}

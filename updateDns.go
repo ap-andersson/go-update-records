@@ -194,53 +194,63 @@ func updateDomain(ctx context.Context, client *glesys.Client, domain DomainHosts
 	}
 
 	for _, host := range domain.Hosts {
-		selectedRecord := findARecord(*currentRecords, host)
-		if selectedRecord == nil {
+		selectedRecords := findARecords(*currentRecords, host)
+		if len(selectedRecords) == 0 {
 			log(false, "Unable to find an A record for host %s in domain %s, skipping", host, domain.Domain)
 			continue
 		}
-
-		if selectedRecord.Data == ipAddress.String() {
-			log(true, "Already correct: %s", formatRecord(*selectedRecord))
-			skippedRecords = append(skippedRecords, fmt.Sprintf("%s.%s", host, domain.Domain))
-			continue
+		if len(selectedRecords) > 1 {
+			log(true, "Found %d A records for host %s, updating all of them", len(selectedRecords), host)
 		}
 
-		log(false, "Updating selected record: %s", formatRecord(*selectedRecord))
-
-		params := glesys.UpdateRecordParams{
-			RecordID: selectedRecord.RecordID,
-			Host:     selectedRecord.Host,
-			Data:     ipAddress.String(),
-			TTL:      selectedRecord.TTL,
-		}
-		if ttl > 0 {
-			params.TTL = ttl
-		}
-
-		updateCtx, cancel := context.WithTimeout(ctx, requestTimeout)
-		updatedRecord, err := client.DNSDomains.UpdateRecord(updateCtx, params)
-		cancel()
-		if err != nil {
-			if ctx.Err() != nil {
-				return skippedRecords
+		for _, selectedRecord := range selectedRecords {
+			if selectedRecord.Data == ipAddress.String() {
+				log(true, "Already correct: %s", formatRecord(selectedRecord))
+				skippedRecord := fmt.Sprintf("%s.%s", host, domain.Domain)
+				if len(selectedRecords) > 1 {
+					skippedRecord = fmt.Sprintf("%s (%d)", skippedRecord, selectedRecord.RecordID)
+				}
+				skippedRecords = append(skippedRecords, skippedRecord)
+				continue
 			}
-			log(false, "Failed to update record: %s", err)
-			continue
+
+			log(false, "Updating selected record: %s", formatRecord(selectedRecord))
+
+			params := glesys.UpdateRecordParams{
+				RecordID: selectedRecord.RecordID,
+				Host:     selectedRecord.Host,
+				Data:     ipAddress.String(),
+				TTL:      selectedRecord.TTL,
+			}
+			if ttl > 0 {
+				params.TTL = ttl
+			}
+
+			updateCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+			updatedRecord, err := client.DNSDomains.UpdateRecord(updateCtx, params)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return skippedRecords
+				}
+				log(false, "Failed to update record: %s", err)
+				continue
+			}
+			log(false, "Returned record: %s", formatRecord(*updatedRecord))
 		}
-		log(false, "Returned record: %s", formatRecord(*updatedRecord))
 	}
 	return skippedRecords
 }
 
-// findARecord only considers A records, since the same host can also have MX, TXT and other records.
-func findARecord(records []glesys.DNSDomainRecord, host string) *glesys.DNSDomainRecord {
-	for i := range records {
-		if strings.EqualFold(records[i].Type, "A") && strings.EqualFold(records[i].Host, host) {
-			return &records[i]
+// findARecords only returns A records, since the same host can also have MX, TXT and other records.
+func findARecords(records []glesys.DNSDomainRecord, host string) []glesys.DNSDomainRecord {
+	var result []glesys.DNSDomainRecord
+	for _, r := range records {
+		if strings.EqualFold(r.Type, "A") && strings.EqualFold(r.Host, host) {
+			result = append(result, r)
 		}
 	}
-	return nil
+	return result
 }
 
 func formatRecord(r glesys.DNSDomainRecord) string {

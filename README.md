@@ -16,7 +16,7 @@ There are two ways to select the IP address:
 At every interval the application looks up the IP address and updates the configured records that have a different one. If something fails temporarily, it is logged and tried again at the next interval.
 
 - Only existing **A records** (IPv4) are updated. Records are never created or deleted, so create them before you start.
-- If a host has several A records, only the first one is updated.
+- If a host has several A records, all of them are updated.
 - The API key only needs permission for `listrecords` and `updaterecord`.
 
 ## Configuration
