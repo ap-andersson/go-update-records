@@ -6,6 +6,7 @@
 - Invalid configuration exits with an error. Temporary failures are logged and retried at the next interval.
 - Only existing A records are updated. If a host has several, all of them are.
 - `GLESYS_TTL` keeps its default of 300; the README was corrected to match.
+- Pull requests publish images tagged only with the commit hash (`sha-1a2b3c4`), except from forks.
 
 ## Done (2026-12-27)
 

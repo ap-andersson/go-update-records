@@ -46,6 +46,8 @@ The defaults come from `config.yml`, which is read from the working directory (`
 
 An image for amd64 and arm64 is built and published automatically every time code is pushed to master: `ghcr.io/ap-andersson/go-update-records:master`. It runs as a non-root user and does not contain a shell.
 
+Pull requests also publish an image, tagged only with the commit hash, for example `ghcr.io/ap-andersson/go-update-records:sha-1a2b3c4`. Use it to test a change before merging.
+
 Example `docker-compose.yml`:
 
 ```yaml
