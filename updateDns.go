@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/glesys/glesys-go/v7"
+	"github.com/glesys/glesys-go/v8"
 	"github.com/spf13/viper"
 )
 
