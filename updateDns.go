@@ -7,16 +7,26 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/glesys/glesys-go/v8"
 	"github.com/spf13/viper"
 )
 
-type DomainRecord struct {
-	Host   string
+const (
+	publicIpUrl = "https://api.ipify.org"
+	// Applies to each request separately, so one slow call does not affect the others.
+	requestTimeout = 10 * time.Second
+)
+
+// DomainHosts is a domain and the hosts in it that should be kept up to date.
+type DomainHosts struct {
 	Domain string
+	Hosts  []string
 }
 
 type Configurations struct {
@@ -33,8 +43,42 @@ type Configurations struct {
 var verboseLogging bool
 
 func main() {
-
 	log(false, "Starting go-update-records... Woohoo!")
+
+	configuration, err := loadConfiguration()
+	if err != nil {
+		log(false, "%s", err)
+		os.Exit(1)
+	}
+	verboseLogging = configuration.GLESYS_VERBOSE
+
+	domains, err := validateConfiguration(configuration)
+	if err != nil {
+		log(false, "Invalid configuration: %s", err)
+		os.Exit(1)
+	}
+
+	// Cancelled on Ctrl+C and "docker stop", which aborts both waiting and ongoing requests.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	client := glesys.NewClient(configuration.GLESYS_USERNAME, configuration.GLESYS_APIKEY, "go-update-records")
+	interval := time.Duration(configuration.GLESYS_INTERVAL) * time.Second
+
+	for {
+		runOnce(ctx, client, configuration, domains)
+
+		select {
+		case <-ctx.Done():
+			log(false, "Shutting down")
+			return
+		case <-time.After(interval):
+		}
+	}
+}
+
+func loadConfiguration() (Configurations, error) {
+	var configuration Configurations
 
 	viper.AddConfigPath(".")
 	viper.SetConfigName("config")
@@ -42,211 +86,235 @@ func main() {
 	viper.AutomaticEnv()
 
 	if err := viper.ReadInConfig(); err != nil {
-		log(false, "Error reading config file, %s", err)
-		return
+		return configuration, fmt.Errorf("error reading config file: %w", err)
 	}
+	if err := viper.Unmarshal(&configuration); err != nil {
+		return configuration, fmt.Errorf("unable to decode config: %w", err)
+	}
+	return configuration, nil
+}
 
-	var configuration Configurations
+// validateConfiguration reports all problems at once and returns the parsed domains.
+func validateConfiguration(configuration Configurations) ([]DomainHosts, error) {
+	var problems []error
 
-	err := viper.Unmarshal(&configuration)
+	if configuration.GLESYS_USERNAME == "" {
+		problems = append(problems, errors.New("GLESYS_USERNAME is required"))
+	}
+	if configuration.GLESYS_APIKEY == "" {
+		problems = append(problems, errors.New("GLESYS_APIKEY is required"))
+	}
+	if configuration.GLESYS_INTERVAL <= 0 {
+		problems = append(problems, errors.New("GLESYS_INTERVAL must be greater than 0"))
+	}
+	// An empty prefix would match any address, usually 127.0.0.1.
+	if !configuration.GLESYS_USE_PUBLIC_IP && configuration.GLESYS_IP_STARTS_WITH == "" {
+		problems = append(problems, errors.New("GLESYS_IP_STARTS_WITH is required when GLESYS_USE_PUBLIC_IP is false"))
+	}
+	domains, err := parseDomains(configuration.GLESYS_DOMAINS)
 	if err != nil {
-		log(false, "Unable to decode config into struct, %v", err)
+		problems = append(problems, err)
+	}
+
+	return domains, errors.Join(problems...)
+}
+
+// parseDomains parses "<domain1>#<host1>,<host2>|<domain2>#<host1>".
+func parseDomains(value string) ([]DomainHosts, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, errors.New("GLESYS_DOMAINS is required")
+	}
+
+	var result []DomainHosts
+	for _, entry := range strings.Split(value, "|") {
+		domain, hostList, found := strings.Cut(entry, "#")
+		domain = strings.TrimSpace(domain)
+		if !found || domain == "" {
+			return nil, fmt.Errorf("GLESYS_DOMAINS has an invalid entry %q, expected <domain>#<host1>,<host2>", entry)
+		}
+
+		var hosts []string
+		for _, host := range strings.Split(hostList, ",") {
+			host = strings.TrimSpace(host)
+			if host == "" || strings.Contains(host, "#") {
+				return nil, fmt.Errorf("GLESYS_DOMAINS has an empty or invalid host in entry %q", entry)
+			}
+			hosts = append(hosts, host)
+		}
+		result = append(result, DomainHosts{Domain: domain, Hosts: hosts})
+	}
+	return result, nil
+}
+
+func runOnce(ctx context.Context, client *glesys.Client, configuration Configurations, domains []DomainHosts) {
+	log(true, "Starting run")
+
+	ipAddress, err := getRelevantIpAddress(ctx, configuration)
+	if err != nil {
+		if ctx.Err() == nil {
+			log(false, "Failed to get relevant IP, skipping run. Reason: %s", err)
+		}
 		return
 	}
+	log(true, "Using IP: %s", ipAddress)
 
-	verboseLogging = configuration.GLESYS_VERBOSE
-
-	domains := configuration.GLESYS_DOMAINS
-
-	recordsList := make([]DomainRecord, 0)
-	domainSplit := strings.Split(domains, "|")
-	for _, domainInfo := range domainSplit {
-		domainInfoSplit := strings.Split(domainInfo, "#")
-		domain := domainInfoSplit[0]
-		hosts := strings.Split(domainInfoSplit[1], ",")
-		for _, host := range hosts {
-			newRecord := DomainRecord{}
-			newRecord.Domain = domain
-			newRecord.Host = host
-			recordsList = append(recordsList, newRecord)
-		}
-	}
-
-	for {
-		log(true, "Starting run @ %s", time.Now().Format(time.DateTime))
-
-		skippedRecords := make([]string, 0)
-		myContext, myCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer myCancel()
-		client := glesys.NewClient(configuration.GLESYS_USERNAME, configuration.GLESYS_APIKEY, "go-update-records")
-
-		ipAddress, error := getRelevantIpAddress(configuration)
-		if error != nil {
-			log(false, "Failed to get relevant IP, skipping run. Reason: %s", error.Error())
+	var skippedRecords []string
+	for _, domain := range domains {
+		skippedRecords = append(skippedRecords, updateDomain(ctx, client, domain, ipAddress, configuration.GLESYS_TTL)...)
+		if ctx.Err() != nil {
 			return
 		}
-		log(true, "Using IP: %s", ipAddress.String())
-
-		var recordsMap = make(map[string][]string)
-		for _, record := range recordsList {
-			if recordsMap[record.Domain] == nil {
-				recordsMap[record.Domain] = make([]string, 0)
-			}
-			recordsMap[record.Domain] = append(recordsMap[record.Domain], record.Host)
-		}
-
-		for domain, hosts := range recordsMap {
-
-			currentRecords, error := client.DNSDomains.ListRecords(myContext, domain)
-			if error != nil {
-				log(false, "Failed to fetch current records for domain %s. Skipping. Error: %s", domain, error.Error())
-				continue
-			}
-
-			log(true, "Printing all A records for domain %s", domain)
-			for _, r := range *currentRecords {
-				if strings.EqualFold(r.Type, "a") {
-					log(true, "    %d-%s.%s:%s (%d)",
-						r.RecordID,
-						r.Host,
-						r.DomainName,
-						r.Data,
-						r.TTL)
-				}
-			}
-
-			for _, host := range hosts {
-				var selectedRecord *glesys.DNSDomainRecord
-				for _, r := range *currentRecords {
-					if strings.EqualFold(r.Host, host) {
-						selectedRecord = &r
-						break
-					}
-				}
-				if selectedRecord == nil {
-					log(false, "Unable to find host %s, skipping", host)
-					continue
-				}
-
-				log(true, "Selected record to update: %d-%s.%s:%s (%d)",
-					selectedRecord.RecordID,
-					selectedRecord.Host,
-					selectedRecord.DomainName,
-					selectedRecord.Data,
-					selectedRecord.TTL)
-
-				if strings.EqualFold(selectedRecord.Data, ipAddress.String()) {
-					log(true, "Existing values are correct, no update needed.")
-					skippedRecords = append(skippedRecords, fmt.Sprintf("%s.%s", host, domain))
-					continue
-				}
-
-				log(false, "Updating selected record: %d-%s.%s:%s (%d)",
-					selectedRecord.RecordID,
-					selectedRecord.Host,
-					selectedRecord.DomainName,
-					selectedRecord.Data,
-					selectedRecord.TTL)
-
-				updateRecordParams := glesys.UpdateRecordParams{}
-				updateRecordParams.RecordID = selectedRecord.RecordID
-				updateRecordParams.Host = selectedRecord.Host
-				updateRecordParams.Data = ipAddress.String()
-				updateRecordParams.TTL = selectedRecord.TTL
-
-				if configuration.GLESYS_TTL > 0 {
-					updateRecordParams.TTL = configuration.GLESYS_TTL
-				}
-
-				updatedRecord, error := client.DNSDomains.UpdateRecord(myContext, updateRecordParams)
-
-				if error != nil {
-					log(false, "Failed to update record: %s", error.Error())
-					continue
-				}
-
-				log(false, "Returned record: %d-%s.%s:%s (%d)",
-					updatedRecord.RecordID,
-					updatedRecord.Host,
-					updatedRecord.DomainName,
-					updatedRecord.Data,
-					updatedRecord.TTL)
-			}
-
-		}
-
-		if len(skippedRecords) > 0 {
-			log(false, "Did not need to update: %s", strings.Join(skippedRecords, ", "))
-		}
-
-		log(true, "Finishing run @ %s", time.Now().Format(time.DateTime))
-
-		time.Sleep(time.Duration(configuration.GLESYS_INTERVAL) * time.Second)
 	}
 
+	if len(skippedRecords) > 0 {
+		log(false, "Did not need to update: %s", strings.Join(skippedRecords, ", "))
+	}
+	log(true, "Finishing run")
 }
 
-func log(verboseOnly bool, format string, a ...interface{}) {
+// updateDomain updates the A records of the hosts and returns those that were already correct.
+func updateDomain(ctx context.Context, client *glesys.Client, domain DomainHosts, ipAddress net.IP, ttl int) []string {
+	var skippedRecords []string
+
+	listCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+	currentRecords, err := client.DNSDomains.ListRecords(listCtx, domain.Domain)
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			log(false, "Failed to fetch current records for domain %s. Skipping. Error: %s", domain.Domain, err)
+		}
+		return nil
+	}
+
+	log(true, "Printing all A records for domain %s", domain.Domain)
+	for _, r := range *currentRecords {
+		if strings.EqualFold(r.Type, "A") {
+			log(true, "    %s", formatRecord(r))
+		}
+	}
+
+	for _, host := range domain.Hosts {
+		selectedRecord := findARecord(*currentRecords, host)
+		if selectedRecord == nil {
+			log(false, "Unable to find an A record for host %s in domain %s, skipping", host, domain.Domain)
+			continue
+		}
+
+		if selectedRecord.Data == ipAddress.String() {
+			log(true, "Already correct: %s", formatRecord(*selectedRecord))
+			skippedRecords = append(skippedRecords, fmt.Sprintf("%s.%s", host, domain.Domain))
+			continue
+		}
+
+		log(false, "Updating selected record: %s", formatRecord(*selectedRecord))
+
+		params := glesys.UpdateRecordParams{
+			RecordID: selectedRecord.RecordID,
+			Host:     selectedRecord.Host,
+			Data:     ipAddress.String(),
+			TTL:      selectedRecord.TTL,
+		}
+		if ttl > 0 {
+			params.TTL = ttl
+		}
+
+		updateCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+		updatedRecord, err := client.DNSDomains.UpdateRecord(updateCtx, params)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return skippedRecords
+			}
+			log(false, "Failed to update record: %s", err)
+			continue
+		}
+		log(false, "Returned record: %s", formatRecord(*updatedRecord))
+	}
+	return skippedRecords
+}
+
+// findARecord only considers A records, since the same host can also have MX, TXT and other records.
+func findARecord(records []glesys.DNSDomainRecord, host string) *glesys.DNSDomainRecord {
+	for i := range records {
+		if strings.EqualFold(records[i].Type, "A") && strings.EqualFold(records[i].Host, host) {
+			return &records[i]
+		}
+	}
+	return nil
+}
+
+func formatRecord(r glesys.DNSDomainRecord) string {
+	return fmt.Sprintf("%d-%s.%s:%s (%d)", r.RecordID, r.Host, r.DomainName, r.Data, r.TTL)
+}
+
+func log(verboseOnly bool, format string, a ...any) {
 	if !verboseOnly || verboseLogging {
-		if !strings.HasSuffix(format, "\n") {
-			format += "\n"
-		}
-		fmt.Printf("["+time.Now().Format(time.DateTime)+"] "+format, a...)
+		fmt.Printf("[%s] %s\n", time.Now().Format(time.DateTime), fmt.Sprintf(format, a...))
 	}
 }
 
-func getRelevantIpAddress(configuration Configurations) (ip net.IP, err error) {
-	var returnValue net.IP
+func getRelevantIpAddress(ctx context.Context, configuration Configurations) (net.IP, error) {
 	if configuration.GLESYS_USE_PUBLIC_IP {
-		log(true, "Finding public IP...")
-		resp, error := http.Get("https://api.ipify.org")
-		if error != nil {
-			log(false, "Error while retrieving the public IP")
-			return nil, errors.New("error while fetching the public IP")
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
+		return getPublicIp(ctx, publicIpUrl)
+	}
+	return getLocalIp(configuration.GLESYS_IP_STARTS_WITH)
+}
+
+func getPublicIp(ctx context.Context, url string) (net.IP, error) {
+	log(true, "Finding public IP...")
+
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("error while creating public IP request: %w", err)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("error while fetching the public IP: %w", err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status when fetching the public IP: %s", response.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 1024))
+	if err != nil {
+		return nil, fmt.Errorf("error while reading the public IP: %w", err)
+	}
+
+	ipAddress := net.ParseIP(strings.TrimSpace(string(body))).To4()
+	if ipAddress == nil {
+		return nil, fmt.Errorf("public IP is not a valid IPv4 address: %q", body)
+	}
+	return ipAddress, nil
+}
+
+func getLocalIp(prefix string) (net.IP, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("error while fetching interfaces: %w", err)
+	}
+
+	for _, currInterface := range interfaces {
+		log(true, "  Current interface: %s", currInterface.Name)
+		addresses, err := currInterface.Addrs()
 		if err != nil {
-			log(false, "Error while retrieving the public IP")
-			return nil, errors.New("error while reading response when fetching public IP")
+			log(false, "Error while fetching addresses for interface: %s", err)
+			continue
 		}
-		ipAsString := string(body)
-		returnValue = net.ParseIP(ipAsString)
-		if returnValue == nil {
-			return nil, errors.New("failed to parse public IP: " + ipAsString)
-		}
-		return returnValue, nil
-	} else {
-		interfaces, err := net.Interfaces()
-		if err != nil {
-			log(false, "Error while fetching interfaces: %s", err.Error())
-			return nil, errors.New("Error while fetching interfaces: " + err.Error())
-		}
-		for _, currInterface := range interfaces {
-			log(true, "  Current interface: %s", currInterface.Name)
-			addresses, err := currInterface.Addrs()
-			if err != nil {
-				log(false, "Error while fetching addresses for interface: %s", err.Error())
+		for _, address := range addresses {
+			log(true, "    Current address: %s", address)
+			ipNet, ok := address.(*net.IPNet)
+			if !ok {
 				continue
 			}
-			for _, ipAddress := range addresses {
-				log(true, "    Current address: %s", ipAddress.String())
-				switch ip := ipAddress.(type) {
-				case *net.IPNet:
-
-					if ip.IP.To4() == nil {
-						continue
-					}
-
-					ipAddressStr := ip.IP.To4().String()
-					if strings.HasPrefix(ipAddressStr, configuration.GLESYS_IP_STARTS_WITH) {
-						returnValue = net.ParseIP(ipAddressStr)
-						return returnValue, nil
-					}
-				}
-
+			ipAddress := ipNet.IP.To4()
+			if ipAddress != nil && strings.HasPrefix(ipAddress.String(), prefix) {
+				return ipAddress, nil
 			}
 		}
 	}
-	return nil, errors.New("No local IP found that starts with: " + configuration.GLESYS_IP_STARTS_WITH)
+	return nil, fmt.Errorf("no local IP found that starts with: %s", prefix)
 }
