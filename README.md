@@ -1,36 +1,54 @@
 # go-update-records
-A GO application packaged as a docker container that uses the GO library provided by hosting provider Glesys to update DNS records with new IP address.
+
+A small Go application, packaged as a Docker container, that keeps DNS records at the hosting provider [Glesys](https://glesys.com) updated with your current IP address. It uses the official [glesys-go](https://github.com/glesys/glesys-go) library.
 
 ## Introduction
 
-I am writing this application only to fulfill my needs, which is to either update records on domains with my public IP or any IP found on any adapter that starts with a given string. The first version was written in C# but since Glesys provides a GO library this was he perfect project to try-out the GO language. This is my first real GO project.
+I am writing this application only to fulfill my own needs, which is to update records on domains with either my public IP or a local IP that starts with a given string. The first version was written in C#, but since Glesys provides a Go library this was the perfect project to try out the Go language. This is my first real Go project.
 
-This project is useful to keep your domain synced with your public IP if you don't have static IP where you host services, in your homelab for example.
+There are two ways to select the IP address:
 
-The option to find an IP address based on a string is useful if you want to use your domain name internally in a network, where you want the application to find your current local network IP (when you are using DHCP) and update the domain with that.
+- **Public IP:** keeps your domain synced when you host services, in your homelab for example, without a static IP. The address is fetched from [ipify](https://www.ipify.org).
+- **Local IP:** uses the first IPv4 address on any network adapter that starts with a given string. Useful if you use your domain name inside a network where the machine gets its address from DHCP.
 
-You only need listrecords and updaterecord permission on the account used to access Glesys API at the moment. Which means that the application cannot create or delete records. You pre-create any records you want to be updated.
+## How it works
 
-## Environemtn variables
+At every interval the application looks up the IP address and updates the configured records that have a different one. If something fails temporarily, it is logged and tried again at the next interval.
+
+- Only existing **A records** (IPv4) are updated. Records are never created or deleted, so create them before you start.
+- If a host has several A records, only the first one is updated.
+- The API key only needs permission for `listrecords` and `updaterecord`.
+
+## Configuration
+
+Configuration is done with environment variables. The application exits with an error message if the configuration is invalid.
 
 | Variable | Required | Default value | Description
-| --- | ----------- | --- | ---
-| GLESYS_USE_PUBLIC_IP | Yes |  | Whether to use public IP or IP found by using GLESYS_IP_STARTS_WITH variable
-| GLESYS_TTL | No | Existing value on record | TTL to set on the records
-| GLESYS_INTERVAL | No | 300 | Interval to run in seconds
-| GLESYS_IP_STARTS_WITH | No | | String used to find IP on any adapter to use for the updates. Used together with USE_PUBLIC_IP = false
+| --- | --- | --- | ---
 | GLESYS_USERNAME | Yes | | Username (starts with 'cl') for the API
 | GLESYS_APIKEY | Yes | | API key for the account
-| GLESYS_DOMAINS | Yes | | Domains and hosts that should be updated. Format is '\<domain1>#\<host1>,\<host2>\|\<domain2>#\<host1>,\<host2>'
+| GLESYS_DOMAINS | Yes | | Domains and hosts to update, see below
+| GLESYS_USE_PUBLIC_IP | No | true | `true` to use the public IP, `false` to use a local IP
+| GLESYS_IP_STARTS_WITH | If GLESYS_USE_PUBLIC_IP is false | | Start of the local IP to use, for example `192.168.0.`
+| GLESYS_TTL | No | 300 | TTL in seconds, set when a record gets a new IP. Use 0 to keep the existing TTL
+| GLESYS_INTERVAL | No | 300 | Seconds between runs, must be greater than 0
 | GLESYS_VERBOSE | No | false | Enable verbose logging
 
+The format of `GLESYS_DOMAINS` is `<domain1>#<host1>,<host2>|<domain2>#<host1>,<host2>`. Use `@` for the domain itself and `*` for a wildcard record. For example:
+
+```
+example.com#@,www,*|example.org#home
+```
+
+The defaults come from `config.yml`, which is read from the working directory (`/app` in the container).
 
 ## Docker container
-There is a container that is built every time code is pushed and automatically published. The path to the image is ghcr.io/ap-andersson/go-update-records:master. Below is a docker-compose template.
 
-When you want to use your public IP address you do not need to use netowrk_mode as host.
+An image for amd64 and arm64 is built and published automatically every time code is pushed to master: `ghcr.io/ap-andersson/go-update-records:master`. It runs as a non-root user and does not contain a shell.
 
-``` 
+Example `docker-compose.yml`:
+
+```yaml
 services:
   dns-updater-go:
     image: ghcr.io/ap-andersson/go-update-records:master
@@ -38,10 +56,24 @@ services:
     environment:
       - GLESYS_USERNAME=clxxxx
       - GLESYS_APIKEY=
-      - GLESYS_USE_PUBLIC_IP=true
+      - GLESYS_DOMAINS=example.com#@,www,*|example.org#home
+      # To use a local IP instead of the public one, uncomment these two and network_mode
+      #- GLESYS_USE_PUBLIC_IP=false
       #- GLESYS_IP_STARTS_WITH=192.168.0.
-      - GLESYS_DOMAINS=example1.com#@,www,*|example1.com#@,www,*
       #- GLESYS_VERBOSE=true
     #network_mode: "host"
     restart: unless-stopped
 ```
+
+`network_mode: "host"` is only needed for a local IP, since the container otherwise can't see the network adapters of the host.
+
+## Development
+
+Requires Go 1.27 or later.
+
+```
+go test ./...
+docker build -t go-update-records .
+```
+
+To run it without Docker, set the environment variables and run `go run .` in the repository.
